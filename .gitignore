@@ -1,0 +1,17 @@
+# build artifacts
+obj/
+test_mqm
+test_mqm_business
+*.o
+*.exe
+
+# python venv (doc generation)
+.venv_doc/
+__pycache__/
+*.pyc
+
+# editor / IDE
+.vscode/
+
+# archives / local bundles
+*.zip
