@@ -4,6 +4,7 @@ test_mqm
 test_mqm_business
 *.o
 *.exe
+trace_out/
 
 # python venv (doc generation)
 .venv_doc/

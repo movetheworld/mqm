@@ -8,7 +8,10 @@
  */
 #include "../inc/mqm_top.h"
 #include "../inc/mqm_sched_ram.h"
+#include "../inc/mqm_pipeline_trace.h"
 #include <algorithm>
+
+namespace MT = mqm_trace;
 #include <cstdint>
 #include <cstring>
 
@@ -154,6 +157,10 @@ void MQM::apb_transport(tlm::tlm_generic_payload &trans,
 /* vpe_db_in_transport — 外部门铃 TLM 写口，转发至 QMU::vpe_db_transport。
  * 参数：trans — TLM 写事务；delay — 模拟延迟。
  */
+namespace {
+const sc_core::sc_time kMqmDoorbellIngressDelay(1, sc_core::SC_NS);
+} // namespace
+
 void MQM::vpe_db_in_transport(tlm::tlm_generic_payload &trans,
                               sc_core::sc_time &delay) {
   // Forward external doorbell write transaction to QMU.
@@ -161,6 +168,21 @@ void MQM::vpe_db_in_transport(tlm::tlm_generic_payload &trans,
     trans.set_response_status(tlm::TLM_GENERIC_ERROR_RESPONSE);
     return;
   }
+  if (trans.get_command() == tlm::TLM_WRITE_COMMAND &&
+      trans.get_data_ptr() != nullptr &&
+      trans.get_data_length() >= sizeof(DoorbellPayload)) {
+    const DoorbellPayload *db =
+        reinterpret_cast<const DoorbellPayload *>(trans.get_data_ptr());
+    const uint32_t flow_id = MT::register_flow(
+        static_cast<uint32_t>(db->func_id.to_uint()),
+        static_cast<uint32_t>(db->qid.to_uint()), db->ctrlq);
+    MQM_TRACE_EVT("MQM", MT::STG_HOST_DB_IN, "recv", flow_id,
+                  static_cast<uint32_t>(db->func_id.to_uint()),
+                  static_cast<uint32_t>(db->qid.to_uint()), 0, 0, 0, 0,
+                  db->ctrlq, static_cast<int32_t>(db->cnt.to_uint()), 0,
+                  "vpe_db_in");
+  }
+  delay += kMqmDoorbellIngressDelay;
   qmu_module->vpe_db_transport(trans, delay);
 }
 
@@ -388,6 +410,8 @@ void MQM::Thread_timing_controller() {
 
     if ((cycle_count % 16) == 0) {
       mqm_reg.credit_generator_cnt = mqm_reg.credit_generator_cnt + 1u;
+      MQM_TRACE_EVT("MQM", MT::STG_TIMING_SLOT, "slot16", 0, 0, 0, 0, 0, 0, 0,
+                    false, static_cast<int32_t>(cycle_count), 0, "timing");
     }
 
     cycle_count++;

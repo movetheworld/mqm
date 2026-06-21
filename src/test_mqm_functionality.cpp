@@ -9,7 +9,10 @@
 #include "../inc/mqm_top.h"
 #include "../inc/mqm_regs.h"
 #include "../inc/mqm_sched_ram.h"
+#include "../inc/mqm_pipeline_trace.h"
 #include <cassert>
+
+namespace MT = mqm_trace;
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -127,6 +130,9 @@ SC_MODULE(DummySource) {
     trans.set_data_ptr(reinterpret_cast<unsigned char *>(&tmp));
     trans.set_data_length(sizeof(tmp));
     top_db_src_socket->b_transport(trans, delay);
+    if (delay > SC_ZERO_TIME) {
+      sc_start(delay);
+    }
     return trans.get_response_status() == tlm::TLM_OK_RESPONSE;
   }
 };
@@ -613,9 +619,11 @@ int sc_main(int argc, char *argv[]) {
   while (!bps->credit_status.nb_write(grant)) {
     sc_start(1, SC_NS);
   }
+  MQM_TRACE_AUTH_PIPELINE("BPS", grant, -1, "[test_inject] ");
   while (!pps->credit_status.nb_write(grant)) {
     sc_start(1, SC_NS);
   }
+  MQM_TRACE_AUTH_PIPELINE("PPS", grant, -1, "[test_inject] ");
 
   sc_start(2000, SC_NS);
   assert(static_cast<uint32_t>(mqm_reg.qmu_total_in_cnt) >= 1u);

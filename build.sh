@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# 项目标准编译入口：构建 test_mqm 并运行回归。
+# 项目标准编译入口。流水 trace 默认开启，仿真结束自动导出 HTML。
 set -euo pipefail
 cd "$(dirname "$0")"
-make test
-./test_mqm
+make all test
+if [[ "${RUN_TEST:-1}" == "1" ]]; then
+  ./test_mqm
+fi

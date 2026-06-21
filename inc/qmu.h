@@ -152,6 +152,12 @@ public:
     // ----- SC_METHOD（敏感列表进程，相邻注册便于对照）-----
     SC_METHOD(Method_initialize_ram);
     sensitive << rst_n.neg();
+    SC_METHOD(Method_host_db_afifo_commit);
+    sensitive << mqm_clk.pos();
+    dont_initialize();
+    SC_METHOD(Method_sched_pipeline_advance);
+    sensitive << mqm_clk.pos();
+    dont_initialize();
     SC_METHOD(Method_crs_generation);
     sensitive << slot_16.pos();
     SC_METHOD(Method_queue_management);
@@ -172,6 +178,10 @@ public:
 
   // ----- SC_METHOD 进程入口 -----
   void Method_initialize_ram();
+  /** RTL：ingress  staging → host_db_afifo 写口（clk 上升沿 1 拍延迟）。 */
+  void Method_host_db_afifo_commit();
+  /** RTL：L1 pick → L2 dequeue → VPE out 三级流水，每级 ≥1 clk。 */
+  void Method_sched_pipeline_advance();
   void Method_crs_generation();
   void Method_queue_management();
   void Method_flow_calibration();
@@ -285,7 +295,7 @@ private:
   void sync_vf_list_stat();
   void sync_queue_list_hw_ram(sc_dt::sc_uint<16> leaf_id);
   void schedule_level1(); // CMDQ and channel scheduling
-  void schedule_level2(); // Queue scheduling
+  bool schedule_level2_dequeue(QueueData &out); // L2 pop + 预扣，不发 VPE
 
   void handle_pkt_feedback(const FeedbackPayload &pkt_fb);
   void chan_bd_fc_replenish(unsigned chan_id);
@@ -307,6 +317,11 @@ private:
   // AFIFO management
   sc_dt::sc_uint<9> host_db_wr_ptr; // Write pointer for host_db_afifo
   sc_dt::sc_uint<9> host_db_rd_ptr; // Read pointer for host_db_afifo
+  /** RTL ingress：TLM 先写 staging，下一 clk 提交 AFIFO。 */
+  DoorbellPayload host_db_staging_{};
+  bool host_db_staging_valid_{false};
+  uint64_t host_db_staging_accept_ns_{0};
+  uint64_t host_db_afifo_last_wr_ns_{0};
   sc_dt::sc_uint<9> ep4_afifo_wr_ptr; // Write pointer for ep4_fb_afifo
   sc_dt::sc_uint<9> ep4_afifo_rd_ptr; // Read pointer for ep4_fb_afifo
   sc_dt::sc_uint<11> ep4_fb_wr_ptr; // Write pointer for ep4_fb_fifo
@@ -316,6 +331,10 @@ private:
   /** 本 slot_4 内一级调度选中的 VF/leaf，供二级读 head 出队。 */
   QueueData lvl1_sched_pick_;
   bool lvl1_sched_valid_{false};
+  uint64_t lvl1_pick_ns_{0};
+  QueueData sched_l2_data_{};
+  bool sched_l2_valid_{false};
+  uint64_t sched_l2_done_ns_{0};
   sc_fifo<DoorbellPayload> credit_generator;
   /** 入队汇报 4 拍限速：非 0 时本拍不可再 process_doorbell_internal。 */
   sc_dt::sc_uint<4> enqueue_rate_cnt_{0};

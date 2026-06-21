@@ -4,6 +4,7 @@
  * ============================================================================
  * 绑定 QMU/VPE 门铃与 APB/EP4/BD socket；复位 10ns 后释放 1000ns。扩展台架时可
  * 替换 DummySource 为真实激励序列或从文件读门铃 trace。
+ * 流水 trace 默认开启，进程结束自动导出 trace_out/mqm_pipeline_trace.html。
  * DummySink::b_transport 恒 OK，用于吸收 VPE 门铃与中断 socket 的 TLM 完成语义。
  * DummySource 仅占位 socket 名，便于与 MQM 端口表一一对应扩展。
  * 回归测试请使用 test_mqm（TEST_MODE）而非本最小 main。

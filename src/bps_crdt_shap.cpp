@@ -3,7 +3,117 @@
 #include "../inc/mqm_sched_ram.h"
 #include "../inc/mqm_shap_detail.h"
 #include "../inc/mqm_shap_sim_constants.h"
+#include "../inc/mqm_pipeline_trace.h"
 #include "../inc/qmu.h"
+
+namespace MT = mqm_trace;
+namespace SD = mqm_shap_detail;
+
+namespace {
+
+void bps_enque_route_with_trace(BPS_CRDT_SHAP &m, QueueData &qd) {
+  bool ret = m.enque_fifo[3].nb_read(qd);
+  if (ret) {
+    const uint32_t vmg_id = SD::clamp_vmg(qd.vmg_id);
+    const uint32_t ce = SD::clamp_cireir(qd.vmg_cir_eir);
+    const uint32_t up = SD::clamp_up(qd.up);
+    m.vmg_wfq_inqueues[vmg_id][ce][up].push_back(qd);
+    m.vmg_valid[vmg_id] = 1;
+    m.vmg_count[vmg_id]++;
+    MQM_TRACE_QD_ONCE("BPS", MT::STG_BPS_AUTH_L4_VMG, "auth_enq", 0, qd, 0, 0,
+                      "L4 VMG wfq_in");
+  }
+  ret = m.enque_fifo[2].nb_read(qd);
+  if (ret) {
+    const uint32_t vm_id = SD::clamp_vm(qd.vm_id);
+    const uint32_t ce = SD::clamp_cireir(qd.vm_cir_eir);
+    const uint32_t up = SD::clamp_up(qd.up);
+    m.vm_wfq_inqueues[vm_id][ce][up].push_back(qd);
+    m.vm_valid[vm_id] = 1;
+    m.vm_count[vm_id]++;
+    MQM_TRACE_QD_ONCE("BPS", MT::STG_BPS_AUTH_L3_VM, "auth_enq", 0, qd, 0, 0,
+                      "L3 VM wfq_in");
+  }
+  ret = m.enque_fifo[1].nb_read(qd);
+  if (ret) {
+    const uint32_t vf_id = SD::clamp_vf(qd.vf_id);
+    const uint32_t ce = SD::clamp_cireir(qd.vf_cir_eir);
+    const uint32_t up = SD::clamp_up(qd.up);
+    m.vf_wfq_inqueues[vf_id][ce][up].push_back(qd);
+    m.vf_valid[vf_id] = 1;
+    m.vf_count[vf_id]++;
+    MQM_TRACE_QD_ONCE("BPS", MT::STG_BPS_AUTH_L2_VF, "auth_enq", 0, qd, 0, 0,
+                      "L2 VF wfq_in");
+  }
+  ret = m.enque_fifo[0].nb_read(qd);
+  if (ret) {
+    const uint32_t leaf_id = SD::clamp_leaf(qd.leaf_id);
+    const uint32_t ce = SD::clamp_cireir(qd.leaf_cir_eir);
+    const uint32_t up = SD::clamp_up(qd.up);
+    m.leaf_wfq_inqueues[leaf_id][ce][up].push_back(qd);
+    m.leaf_count[leaf_id]++;
+  }
+}
+
+void bps_enque_pull_with_trace(BPS_CRDT_SHAP &m, uint32_t &sch_enq_vm_id,
+                               uint32_t &sch_enq_vf_id,
+                               uint32_t &sch_enq_leaf_id, QueueData &qd) {
+  if (m.vm_count[sch_enq_vm_id]) {
+    if (SD::pop_from_wfq(m.vm_wfq_inqueues[sch_enq_vm_id], qd)) {
+      if (m.enque_fifo[3].nb_write(qd)) {
+        if (m.vm_count[sch_enq_vm_id] > 0u) {
+          m.vm_count[sch_enq_vm_id]--;
+        }
+        MQM_TRACE_QD_ONCE("BPS", MT::STG_BPS_AUTH_L3_VM, "auth_up", 0, qd, 0, 0,
+                          "L3 VM→L4 cross_fifo");
+      } else {
+        SD::push_front_wfq(m.vm_wfq_inqueues[sch_enq_vm_id], qd,
+                             SD::clamp_cireir(qd.vm_cir_eir));
+      }
+    } else {
+      m.vm_count[sch_enq_vm_id] = 0;
+    }
+    sch_enq_vm_id = (sch_enq_vm_id + 1) % SD::kVmSlots;
+  }
+
+  if (m.vf_count[sch_enq_vf_id]) {
+    if (SD::pop_from_wfq(m.vf_wfq_inqueues[sch_enq_vf_id], qd)) {
+      if (m.enque_fifo[2].nb_write(qd)) {
+        if (m.vf_count[sch_enq_vf_id] > 0u) {
+          m.vf_count[sch_enq_vf_id]--;
+        }
+        MQM_TRACE_QD_ONCE("BPS", MT::STG_BPS_AUTH_L2_VF, "auth_up", 0, qd, 0, 0,
+                          "L2 VF→L3 cross_fifo");
+      } else {
+        SD::push_front_wfq(m.vf_wfq_inqueues[sch_enq_vf_id], qd,
+                             SD::clamp_cireir(qd.vf_cir_eir));
+      }
+    } else {
+      m.vf_count[sch_enq_vf_id] = 0;
+    }
+    sch_enq_vf_id = (sch_enq_vf_id + 1) % SD::kVfSlots;
+  }
+
+  if (m.leaf_count[sch_enq_leaf_id]) {
+    if (SD::pop_from_wfq(m.leaf_wfq_inqueues[sch_enq_leaf_id], qd)) {
+      if (m.enque_fifo[1].nb_write(qd)) {
+        if (m.leaf_count[sch_enq_leaf_id] > 0u) {
+          m.leaf_count[sch_enq_leaf_id]--;
+        }
+        MQM_TRACE_QD_ONCE("BPS", MT::STG_BPS_AUTH_L1_LEAF, "auth_up", 0, qd, 0,
+                          0, "L1 Leaf→L2 cross_fifo");
+      } else {
+        SD::push_front_wfq(m.leaf_wfq_inqueues[sch_enq_leaf_id], qd,
+                             SD::clamp_cireir(qd.leaf_cir_eir));
+      }
+    } else {
+      m.leaf_count[sch_enq_leaf_id] = 0;
+    }
+    sch_enq_leaf_id = (sch_enq_leaf_id + 1) % SD::kLeafSlots;
+  }
+}
+
+} // namespace
 
 /*
  * ============================================================================
@@ -116,9 +226,15 @@ bool BPS_CRDT_SHAP::try_push_xir_trigger(const QueueData &qd) {
  */
 void BPS_CRDT_SHAP::merge_rr_try_output() {
   ensure_bps_side_tables();
-  SD::shap_merge_rr_output(leaf_inflight_bitmap_, crs_trigger_fifo_,
-                           crs_fifo_bitmap_, xir_trigger_fifo_, xir_fifo_bitmap_,
-                           enque_fifo[0], merge_rr_phase_);
+  QueueData merged;
+  if (SD::shap_merge_rr_output(leaf_inflight_bitmap_, crs_trigger_fifo_,
+                               crs_fifo_bitmap_, xir_trigger_fifo_,
+                               xir_fifo_bitmap_, enque_fifo[0], merge_rr_phase_,
+                               &merged)) {
+    MQM_TRACE_QD("BPS", MT::STG_BPS_AUTH_MERGE, "merge_enq", 0, merged,
+                  static_cast<int32_t>(merged.crs), 0, "enque_fifo[0]");
+    MQM_TRACE_AUTH_PIPELINE("BPS", merged, 1, "");
+  }
 }
 
 /* detect_bps_cfg_change — 对 BPS 整形 CSR 做异或指纹；变化时停顿 kShapCfgChangePauseCycles 拍。
@@ -164,6 +280,7 @@ void BPS_CRDT_SHAP::deque_round_leaf(uint32_t &sch_leaf_id, QueueData &qd) {
       }
       qd.bps_grant_bytes = sc_dt::sc_uint<30>(gv);
       if (credit_status.nb_write(qd)) {
+        MQM_TRACE_AUTH_PIPELINE("BPS", qd, -1, "");
         (void)SD::consume_dual_token(leaf_cir_token[leaf_slot],
                                       leaf_eir_token[leaf_slot], nullptr);
         mqm_reg.dev_credit_cnt = mqm_reg.dev_credit_cnt + 1u;
@@ -210,6 +327,8 @@ void BPS_CRDT_SHAP::deque_round_vf(uint32_t &sch_vf_id, QueueData &qd) {
     const uint32_t up = SD::clamp_up(qd.up);
     leaf_wfq_outqueues[leaf_id][ce][up].push_back(qd);
     leaf_count[leaf_id]++;
+    MQM_TRACE_QD_ONCE("BPS", MT::STG_BPS_AUTH_L2_VF, "auth_prop", 0, qd, 0, 0,
+                      "L2 VF→Leaf wfq_out");
   } else {
     vf_count[sch_vf_id] = 0;
   }
@@ -236,6 +355,8 @@ void BPS_CRDT_SHAP::deque_round_vm(uint32_t &sch_vm_id, QueueData &qd) {
     const uint32_t up = SD::clamp_up(qd.up);
     vf_wfq_outqueues[vf_id][ce][up].push_back(qd);
     vf_count[vf_id]++;
+    MQM_TRACE_QD_ONCE("BPS", MT::STG_BPS_AUTH_L3_VM, "auth_prop", 0, qd, 0, 0,
+                      "L3 VM→VF wfq_out");
   } else {
     vm_count[sch_vm_id] = 0;
   }
@@ -262,6 +383,8 @@ void BPS_CRDT_SHAP::deque_round_vmg(uint32_t &sch_vmg_id, QueueData &qd) {
     const uint32_t up = SD::clamp_up(qd.up);
     vm_wfq_outqueues[vm_id][ce][up].push_back(qd);
     vm_count[vm_id]++;
+    MQM_TRACE_QD_ONCE("BPS", MT::STG_BPS_AUTH_L4_VMG, "auth_prop", 0, qd, 0, 0,
+                      "L4 VMG→VM wfq_out");
   } else {
     vmg_count[sch_vmg_id] = 0;
   }
@@ -280,6 +403,8 @@ void BPS_CRDT_SHAP::Thread_enque_scan() {
     ensure_bps_side_tables();
     const bool ret = bps_in_data.nb_read(qd);
     if (ret) {
+      MQM_TRACE_QD("BPS", MT::STG_BPS_AUTH_REQ, "auth_req", 0, qd,
+                    static_cast<int32_t>(qd.crs), 0, "bps_in_data");
       const uint32_t leaf_id = SD::clamp_leaf(qd.leaf_id);
       leaf_parent_vf_[leaf_id] = sc_dt::sc_uint<10>(qd.vf_id & 0x3ffu);
       leaf_parent_vm_[leaf_id] = sc_dt::sc_uint<10>(qd.vm_id & 0x3ffu);
@@ -317,9 +442,9 @@ void BPS_CRDT_SHAP::Thread_enque_process() {
   uint32_t sch_enq_vm_id = 0;
   while (true) {
     if (rst_n.read()) {
-      SD::shap_enque_pull_vm_vf_leaf_round(*this, sch_enq_vm_id, sch_enq_vf_id,
-                                           sch_enq_leaf_id, qd);
-      SD::shap_enque_route_from_cross_fifos(*this, qd);
+      bps_enque_pull_with_trace(*this, sch_enq_vm_id, sch_enq_vf_id,
+                                  sch_enq_leaf_id, qd);
+      bps_enque_route_with_trace(*this, qd);
     }
     wait();
   }
@@ -567,6 +692,8 @@ void BPS_CRDT_SHAP::Method_update_tokens() {
   refresh_grant_budgets();
 
   mqm_reg.bps_shap_ready = 0xfu;
+  MQM_TRACE_EVT("BPS", MT::STG_BPS_TOKEN, "tick", 0, 0, 0, 0, 0, 0, 0, false, 0,
+                0, "slot_4");
 }
 
 /*
@@ -621,6 +748,8 @@ void BPS_CRDT_SHAP::Method_bps_auth_generator_tick() {
     if (!can_inject)
       continue;
     vmg_single_token[vmg] = vmg_single_token[vmg] + 1u;
+    MQM_TRACE_EVT("BPS", MT::STG_BPS_AUTH, "inject", 0, 0, 0, 0, 0, 0, vmg,
+                  false, static_cast<int32_t>(vmg), 0, "vmg_single_token");
     bps_auth_rr_vmg_ = (vmg + 1u) % SD::kVmgSlots;
     break;
   }

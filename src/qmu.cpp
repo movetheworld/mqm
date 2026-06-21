@@ -2,6 +2,13 @@
 #include <iostream>
 #include "../inc/mqm_regs.h"
 #include "../inc/mqm_sched_ram.h"
+#include "../inc/mqm_pipeline_trace.h"
+
+namespace MT = mqm_trace;
+
+namespace {
+const sc_core::sc_time kQmuDoorbellIngressDelay(1, sc_core::SC_NS);
+} // namespace
 
 /*
  * QMU 流程总览（与《MQM_流程设计.md》对齐）
@@ -28,10 +35,11 @@
  *    - add_to_vf_list() 管一级 leaf 链表，含 CMDQ 特殊路径。
  *    - add_to_queue_list() 管二级 qid 队列。
  *
- * 6) 调度与出队：
- *    - queue_management() 每 slot_4 执行：先 schedule_level1，再 schedule_level2（同拍 ⑥→⑦→⑧）。
+ * 6) 调度与出队（RTL 三级流水，每级 ≥1 clk）：
+ *    - queue_management() 每 slot_4 执行 schedule_level1（L1 选 leaf）。
+ *    - Method_sched_pipeline_advance() 在 clk.pos：L2 出队预扣 → 下一拍 VPE 发送。
  *    - schedule_level1：CMDQ 严格优先 + 普通通道 SP/RR。
- *    - schedule_level2：真实出队，执行 BPS/BD/PPS 顺序预扣并发往 VPE。
+ *    - schedule_level2_dequeue：BPS/BD/PPS 预扣与计数递减，结果暂存 pre_vpe_out。
  *
  * 7) 反馈校准：
  *    - flow_calibration() 消费 EP4 反馈，修正 credit 与 BD 使用量。
@@ -475,22 +483,69 @@ void QMU::vpe_db_transport(tlm::tlm_generic_payload &trans,
       (assert_lvl == 0u) || (used < assert_lvl);
 
   if (phys_room && below_prog_assert) {
-    // 步骤3：可写则入 FIFO，并更新输入计数与指针状态。
-    host_db_afifo[host_db_wr_ptr] = *data_ptr;
-
-    doorbell_in_count++;
-    mqm_reg.qmu_total_in_cnt = static_cast<uint32_t>(doorbell_in_count);
-
-    host_db_wr_ptr = (host_db_wr_ptr + 1) % kHostDbFifoDepth;
-    afifo_full[0] = host_db_afifo_full_state(host_db_wr_ptr, host_db_rd_ptr);
-    afifo_empty[0] = false;
+    if (host_db_staging_valid_) {
+      trans.set_response_status(tlm::TLM_GENERIC_ERROR_RESPONSE);
+      return;
+    }
+    host_db_staging_ = *data_ptr;
+    host_db_staging_valid_ = true;
+    host_db_staging_accept_ns_ = MT::now_ns();
     trans.set_response_status(tlm::TLM_OK_RESPONSE);
   } else {
     // 步骤3-异常：不可写直接返回错误，交由上游重试或背压处理。
     std::cout << "AFIFO full" << std::endl;
     trans.set_response_status(tlm::TLM_GENERIC_ERROR_RESPONSE);
   }
-  delay += sc_time(5, SC_NS); // Simulated delay
+  delay += kQmuDoorbellIngressDelay;
+}
+
+/* Method_host_db_afifo_commit — RTL：staging 寄存器在 clk 上升沿 1 拍后写入 host_db_afifo。
+ * 与 vpe_db_transport 分离，保证 AFIFO 写比 TLM 接受晚 1 个 clk。
+ */
+void QMU::Method_host_db_afifo_commit() {
+  if (!rst_n.read() || !ready_flag || !host_db_staging_valid_) {
+    return;
+  }
+  if (MT::now_ns() <= host_db_staging_accept_ns_) {
+    return;
+  }
+
+  const unsigned rd = host_db_rd_ptr.to_uint();
+  const unsigned wr = host_db_wr_ptr.to_uint();
+  const unsigned used = ring_fifo_used(wr, rd, kHostDbFifoDepth);
+  const uint32_t afifo_cfg = mqm_reg.host_db_afifo_prog_cfg;
+  unsigned assert_lvl = host_db_afifo_prog_assert(afifo_cfg);
+  if (assert_lvl > kHostDbFifoDepth - 1u) {
+    assert_lvl = kHostDbFifoDepth - 1u;
+  }
+  const bool phys_room =
+      ((host_db_wr_ptr + 1) % kHostDbFifoDepth) != host_db_rd_ptr;
+  const bool below_prog_assert =
+      (assert_lvl == 0u) || (used < assert_lvl);
+
+  if (!phys_room || !below_prog_assert) {
+    return;
+  }
+
+  host_db_afifo[host_db_wr_ptr] = host_db_staging_;
+  const uint32_t func_u =
+      static_cast<uint32_t>(host_db_staging_.func_id.to_uint());
+  const uint32_t qid_u = static_cast<uint32_t>(host_db_staging_.qid.to_uint());
+  const uint32_t flow_id = MT::lookup_flow(func_u, qid_u, host_db_staging_.ctrlq);
+  MQM_TRACE_EVT("QMU", MT::STG_DB_AFIFO_WR, "write", flow_id, func_u, qid_u, 0,
+                0, 0, 0, host_db_staging_.ctrlq,
+                static_cast<int32_t>(host_db_staging_.cnt.to_uint()), 0,
+                "afifo_push+1clk");
+
+  doorbell_in_count++;
+  mqm_reg.qmu_total_in_cnt = static_cast<uint32_t>(doorbell_in_count);
+
+  host_db_wr_ptr = (host_db_wr_ptr + 1) % kHostDbFifoDepth;
+  afifo_full[0] = host_db_afifo_full_state(host_db_wr_ptr, host_db_rd_ptr);
+  afifo_empty[0] = false;
+  host_db_staging_valid_ = false;
+  host_db_afifo_last_wr_ns_ = MT::now_ns();
+  refresh_qmu_fifo_status();
 }
 
 /* pending_enqueue_push — 入队汇报限速溢出时，将 QueueData 压入 32 深 pending 环。
@@ -867,6 +922,11 @@ bool QMU::process_doorbell_internal(const QueueData &qd) {
 
   // 规格步骤②③：双盈余桶门控，FAIL 则本拍不入队。
   if (!surplus_gate_pass(db)) {
+    MQM_TRACE_EVT("QMU", MT::STG_ENQUEUE, "gate_fail", 0,
+                  static_cast<uint32_t>(db.func_id.to_uint()),
+                  static_cast<uint32_t>(db.qid.to_uint()),
+                  static_cast<uint32_t>(crs_leaf.to_uint()), 0, 0, 0, db.ctrlq,
+                  0, 0, "surplus_gate");
     if (crs_leaf < MAX_LEAFS && leaf_pending_pkt_cnt_ram[crs_leaf] > 0u) {
       leaf_pending_pkt_cnt_ram[crs_leaf] =
           leaf_pending_pkt_cnt_ram[crs_leaf] - 1u;
@@ -892,6 +952,12 @@ bool QMU::process_doorbell_internal(const QueueData &qd) {
 
   // 规格步骤⑤：盈余 PASS 后才挂二级 qlist。
   const bool enqueued = add_to_queue_list(db);
+  MQM_TRACE_EVT(
+      "QMU", MT::STG_ENQUEUE, enqueued ? "ok" : "fail", 0,
+      static_cast<uint32_t>(db.func_id.to_uint()),
+      static_cast<uint32_t>(db.qid.to_uint()),
+      static_cast<uint32_t>(crs_leaf.to_uint()), 0, 0, 0, db.ctrlq,
+      enqueued ? 1 : 0, 0, "process_doorbell_internal");
   if (crs_leaf < MAX_LEAFS && leaf_pending_pkt_cnt_ram[crs_leaf] > 0u) {
     leaf_pending_pkt_cnt_ram[crs_leaf] =
         leaf_pending_pkt_cnt_ram[crs_leaf] - 1u;
@@ -1150,6 +1216,9 @@ void QMU::schedule_level1() {
       maybe_requeue_l1_after_pop(data, 0, leaf_id);
       lvl1_sched_pick_ = make_queue_data_from_leaf(data);
       lvl1_sched_valid_ = true;
+      lvl1_pick_ns_ = MT::now_ns();
+      MQM_TRACE_QD("QMU", MT::STG_SCHED_L1, "pick", 0, lvl1_sched_pick_, 0, 0,
+                    "cmdq+slot4");
     }
     cmdq_head = (cmdq_head + 1) % max_cmdq_entries;
     return;
@@ -1180,6 +1249,9 @@ void QMU::schedule_level1() {
       maybe_requeue_l1_after_pop(data, group_id, leaf_id);
       lvl1_sched_pick_ = make_queue_data_from_leaf(data);
       lvl1_sched_valid_ = true;
+      lvl1_pick_ns_ = MT::now_ns();
+      MQM_TRACE_QD("QMU", MT::STG_SCHED_L1, "pick", 0, lvl1_sched_pick_,
+                    static_cast<int32_t>(chan_idx.to_uint()), 0, "channel+slot4");
       current_channel = chan_idx;
       scheduled_chan = true;
       break;
@@ -1187,24 +1259,26 @@ void QMU::schedule_level1() {
   }
 }
 
-/* schedule_level2 — 二级出队：BPS/BD/PPS 预扣、计数递减，经 TLM 发往 VPE。
- * 无参数；依赖 schedule_level1 选中的 lvl1_sched_pick_。
+/* schedule_level2_dequeue — 二级出队：BPS/BD/PPS 预扣、计数递减（RTL 流水级，本拍不发 VPE）。
+ * 参数：out — 出参，弹出的 QueueData。
+ * 返回：成功出队为 true。
  */
-void QMU::schedule_level2() {
+bool QMU::schedule_level2_dequeue(QueueData &out) {
   if (!lvl1_sched_valid_) {
-    return;
+    return false;
   }
-  lvl1_sched_valid_ = false;
 
   const sc_dt::sc_uint<16> leaf_id = lvl1_sched_pick_.leaf_id % MAX_LEAFS;
   const index_t leaf_group = static_cast<index_t>(leaf_id.to_uint());
   if (queue_manager.get_count(leaf_group) == 0) {
-    return;
+    lvl1_sched_valid_ = false;
+    return false;
   }
 
   QueueData data = queue_manager.pop_front(leaf_group);
   if (!data.valid) {
-    return;
+    lvl1_sched_valid_ = false;
+    return false;
   }
 
   const uint32_t qid_u =
@@ -1285,13 +1359,45 @@ void QMU::schedule_level2() {
     update_bps_crs_for_leaf(crs_leaf);
   }
 
-  // data.qid 保持 local_qid，与规格⑧「还原 local_qid 输出 HOST」一致。
-  tlm::tlm_generic_payload tlm_payload;
-  tlm_payload.set_address(0);
-  tlm_payload.set_data_ptr((unsigned char *)&data);
-  tlm_payload.set_data_length(sizeof(data));
-  sc_time delay = SC_ZERO_TIME;
-  vpe_db_out_socket->b_transport(tlm_payload, delay);
+  lvl1_sched_valid_ = false;
+  out = data;
+  return true;
+}
+
+/* Method_sched_pipeline_advance — RTL 调度流水：L1→L2→VPE 每级至少 1 clk。
+ * 优先级：先完成末级 VPE 发送，再 L2 出队，避免同拍合并。
+ */
+void QMU::Method_sched_pipeline_advance() {
+  if (!rst_n.read() || !qmu_ready.read()) {
+    return;
+  }
+
+  if (sched_l2_valid_ && MT::now_ns() > sched_l2_done_ns_) {
+    QueueData data = sched_l2_data_;
+    MQM_TRACE_QD("QMU", MT::STG_VPE_OUT, "send", 0, data, 0, 0, "vpe_db_out+1clk");
+    tlm::tlm_generic_payload tlm_payload;
+    tlm_payload.set_address(0);
+    tlm_payload.set_data_ptr(reinterpret_cast<unsigned char *>(&data));
+    tlm_payload.set_data_length(sizeof(data));
+    sc_time delay = SC_ZERO_TIME;
+    vpe_db_out_socket->b_transport(tlm_payload, delay);
+    sched_l2_valid_ = false;
+    doorbell_out_count++;
+    mqm_reg.qmu_total_out_cnt = static_cast<uint32_t>(doorbell_out_count);
+    return;
+  }
+
+  if (lvl1_sched_valid_ && !sched_l2_valid_ &&
+      MT::now_ns() > lvl1_pick_ns_) {
+    QueueData data;
+    if (schedule_level2_dequeue(data)) {
+      sched_l2_data_ = data;
+      sched_l2_valid_ = true;
+      sched_l2_done_ns_ = MT::now_ns();
+      MQM_TRACE_QD("QMU", MT::STG_SCHED_L2, "dequeue", 0, data, 0, 0,
+                    "pre_vpe_out+1clk");
+    }
+  }
 }
 
 /* update_ep4_feedback_path_empty — 刷新 afifo_empty[1]（EP4 afifo 与 sync fifo 皆空为 true）。
@@ -1354,6 +1460,10 @@ void QMU::Thread_doorbell_parser() {
     }
     // 流程步骤（文档 §3）：门铃解析入口，AFIFO 非空才消费本拍请求。
     if (host_db_rd_ptr != host_db_wr_ptr && !afifo_empty[0]) {
+      if (MT::now_ns() <= host_db_afifo_last_wr_ns_) {
+        wait();
+        continue;
+      }
       // Read from AFIFO
       DoorbellPayload db = host_db_afifo[host_db_rd_ptr];
 
@@ -1380,6 +1490,15 @@ void QMU::Thread_doorbell_parser() {
 
       // 入队计数改在授权通过后的 process_doorbell_internal（规格步骤①）。
       credit_generator.nb_write(db);
+      const uint32_t func_u = static_cast<uint32_t>(db.func_id.to_uint());
+      const uint32_t qid_u = static_cast<uint32_t>(db.qid.to_uint());
+      const uint32_t flow_id = MT::lookup_flow(func_u, qid_u, db.ctrlq);
+      MQM_TRACE_EVT("QMU", MT::STG_DB_PARSER, "parse", flow_id, func_u, qid_u,
+                    static_cast<uint32_t>(crs_leaf.to_uint()), 0, 0, 0,
+                    db.ctrlq, 0, 0, "credit_gen_push+1clk");
+      MQM_TRACE_EVT("QMU", MT::STG_CREDIT_GEN_WR, "write", flow_id, func_u,
+                    qid_u, static_cast<uint32_t>(crs_leaf.to_uint()), 0, 0, 0,
+                    db.ctrlq, 0, 0, "credit_gen+1clk");
 
       // 步骤6：门铃消费完成，推进读指针并刷新 FIFO 状态位。
       host_db_rd_ptr = (host_db_rd_ptr + 1) % kHostDbFifoDepth;
@@ -1409,12 +1528,17 @@ void QMU::Thread_bps_credit_table() {
       ret_bps = bps_credit_status.nb_read(bps_db);
       if (ret_bps) {
         mqm_reg.qmu_rcv_bps_crdt_cnt = mqm_reg.qmu_rcv_bps_crdt_cnt + 1u;
+        MQM_TRACE_QD("QMU", MT::STG_BPS_CRDT_RET, "recv", 0, bps_db,
+                      static_cast<int32_t>(bps_db.bps_grant_bytes.to_uint()), 0,
+                      "bps_credit_status");
       }
     }
     if (pps_req) {
       ret_pps = pps_credit_status.nb_read(pps_db);
       if (ret_pps) {
         mqm_reg.qmu_rcv_pps_crdt_cnt = mqm_reg.qmu_rcv_pps_crdt_cnt + 1u;
+        MQM_TRACE_QD("QMU", MT::STG_PPS_CRDT_RET, "recv", 0, pps_db, 0, 0,
+                      "pps_credit_status");
       }
     }
 
@@ -1576,11 +1700,17 @@ void QMU::Method_initialize_ram() {
     // Initialize FIFO pointers
     host_db_wr_ptr = 0;
     host_db_rd_ptr = 0;
+    host_db_staging_valid_ = false;
+    host_db_staging_accept_ns_ = 0;
+    host_db_afifo_last_wr_ns_ = 0;
     ep4_afifo_wr_ptr = 0;
     ep4_afifo_rd_ptr = 0;
     ep4_fb_wr_ptr = 0;
     ep4_fb_rd_ptr = 0;
     lvl1_sched_valid_ = false;
+    lvl1_pick_ns_ = 0;
+    sched_l2_valid_ = false;
+    sched_l2_done_ns_ = 0;
     enqueue_rate_cnt_ = 0;
     pending_enqueue_head_ = 0;
     pending_enqueue_tail_ = 0;
@@ -1794,29 +1924,36 @@ void QMU::Method_crs_generation() {
   // 步骤4：把判定结果分别送往 BPS/PPS 请求口。
   const bool bps_ok = bps_request_port.nb_write(bps_data);
   const bool pps_ok = pps_request_port.nb_write(pps_data);
+  const uint32_t flow_id = MT::lookup_flow(
+      static_cast<uint32_t>(db.func_id.to_uint()),
+      static_cast<uint32_t>(db.qid.to_uint()), db.ctrlq);
+  MQM_TRACE_QD("QMU", MT::STG_CRS_GEN, "emit", flow_id, bps_data,
+                static_cast<int32_t>(bps_data.crs), 0, "crs_gen");
   if (bps_ok) {
     mqm_reg.qmu_send_bps_crs_cnt = mqm_reg.qmu_send_bps_crs_cnt + 1u;
+    MQM_TRACE_QD("QMU", MT::STG_BPS_REQ, "send", flow_id, bps_data,
+                  static_cast<int32_t>(bps_data.crs), 0, "bps_request_port");
   }
   if (pps_ok) {
     mqm_reg.qmu_send_pps_crs_cnt = mqm_reg.qmu_send_pps_crs_cnt + 1u;
+    MQM_TRACE_QD("QMU", MT::STG_PPS_REQ, "send", flow_id, pps_data,
+                  static_cast<int32_t>(pps_data.crs), 0, "pps_request_port");
   }
   if (!bps_ok || !pps_ok) {
     mqm_reg.mqm_warning |= 1u;
   }
 }
 
-/* Method_queue_management — slot_4 SC_METHOD：同拍执行一级调度再二级出队，更新出队计数。
+/* Method_queue_management — slot_4 SC_METHOD：仅触发一级调度 pick（RTL 流水后续级在 clk 推进）。
  * 无参数；绑定 slot_4.pos()。
  */
 void QMU::Method_queue_management() {
   if (!rst_n.read() || !qmu_ready.read())
     return;
-  lvl1_sched_valid_ = false;
+  if (lvl1_sched_valid_ || sched_l2_valid_) {
+    return;
+  }
   schedule_level1();
-  schedule_level2();
-
-  doorbell_out_count++;
-  mqm_reg.qmu_total_out_cnt = static_cast<uint32_t>(doorbell_out_count);
 }
 
 /* Method_flow_calibration — slot_4 流量校准：afifo→fifo 搬移，读 1 条反馈并修正信用/BD。
@@ -1838,6 +1975,10 @@ void QMU::Method_flow_calibration() {
   const FeedbackPayload pkt_fb = ep4_fb_fifo[ep4_fb_rd_ptr];
   if (pkt_fb.fb_valid && pkt_fb.leaf_id < MAX_LEAFS) {
     handle_pkt_feedback(pkt_fb);
+    MQM_TRACE_EVT("QMU", MT::STG_EP4_FB, "calibrate", 0, 0, 0,
+                  static_cast<uint32_t>(pkt_fb.leaf_id.to_uint()), 0, 0, 0,
+                  false, static_cast<int32_t>(pkt_fb.len.to_uint()), 0,
+                  "flow_calibration");
   }
 
   ep4_fb_rd_ptr =

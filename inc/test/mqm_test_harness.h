@@ -9,6 +9,7 @@
 #include "../mqm_top.h"
 #include "../mqm_regs.h"
 #include "../mqm_sched_ram.h"
+#include "../mqm_pipeline_trace.h"
 #include "../wqm.h"
 #include <cstdint>
 #include <cstring>
@@ -98,6 +99,9 @@ struct DummySource : sc_module {
     trans.set_data_ptr(reinterpret_cast<unsigned char *>(&tmp));
     trans.set_data_length(sizeof(tmp));
     top_db_src_socket->b_transport(trans, delay);
+    if (delay > SC_ZERO_TIME) {
+      sc_start(delay);
+    }
     return trans.get_response_status() == tlm::TLM_OK_RESPONSE;
   }
 };
@@ -287,6 +291,7 @@ public:
     while (!bps()->credit_status.nb_write(qd)) {
       advance_ns(1);
     }
+    MQM_TRACE_AUTH_PIPELINE("BPS", qd, -1, "[test_inject] ");
     return true;
   }
 
@@ -294,6 +299,7 @@ public:
     while (!pps()->credit_status.nb_write(qd)) {
       advance_ns(1);
     }
+    MQM_TRACE_AUTH_PIPELINE("PPS", qd, -1, "[test_inject] ");
     return true;
   }
 

@@ -4,6 +4,108 @@
 #include "../inc/qmu.h"
 #include "../inc/mqm_shap_detail.h"
 #include "../inc/mqm_shap_sim_constants.h"
+#include "../inc/mqm_pipeline_trace.h"
+
+namespace MT = mqm_trace;
+namespace SD = mqm_shap_detail;
+
+namespace {
+
+void pps_enque_route_with_trace(PPS_CRDT_SHAP &m, QueueData &qd) {
+  bool ret = m.enque_fifo[3].nb_read(qd);
+  if (ret) {
+    const uint32_t vm_id = SD::clamp_vm(qd.vm_id);
+    const uint32_t up = SD::clamp_up(qd.up);
+    m.vm_wfq_outqueues[vm_id][up].push_back(qd);
+    m.vm_valid[vm_id] = 1;
+    MQM_TRACE_QD_ONCE("PPS", MT::STG_PPS_AUTH_L3_VM, "auth_enq", 0, qd, 0, 0,
+                      "L3 VM wfq_out");
+  }
+  ret = m.enque_fifo[2].nb_read(qd);
+  if (ret) {
+    const uint32_t vm_id = SD::clamp_vm(qd.vm_id);
+    const uint32_t up = SD::clamp_up(qd.up);
+    m.vm_wfq_inqueues[vm_id][up].push_back(qd);
+    m.vm_valid[vm_id] = 1;
+    m.vm_count[vm_id]++;
+    MQM_TRACE_QD_ONCE("PPS", MT::STG_PPS_AUTH_L3_VM, "auth_enq_in", 0, qd, 0, 0,
+                      "L3 VM wfq_in");
+  }
+  ret = m.enque_fifo[1].nb_read(qd);
+  if (ret) {
+    const uint32_t vf_id = SD::clamp_vf(qd.vf_id);
+    const uint32_t up = SD::clamp_up(qd.up);
+    m.vf_wfq_inqueues[vf_id][up].push_back(qd);
+    m.vf_valid[vf_id] = 1;
+    m.vf_count[vf_id]++;
+    MQM_TRACE_QD_ONCE("PPS", MT::STG_PPS_AUTH_L2_VF, "auth_enq", 0, qd, 0, 0,
+                      "L2 VF wfq_in");
+  }
+  ret = m.enque_fifo[0].nb_read(qd);
+  if (ret) {
+    const uint32_t leaf_id = SD::clamp_leaf(qd.leaf_id);
+    const uint32_t up = SD::clamp_up(qd.up);
+    m.leaf_wfq_inqueues[leaf_id][up].push_back(qd);
+    m.leaf_count[leaf_id]++;
+  }
+}
+
+void pps_enque_pull_with_trace(PPS_CRDT_SHAP &m, uint32_t &sch_enq_vm_id,
+                               uint32_t &sch_enq_vf_id,
+                               uint32_t &sch_enq_leaf_id, QueueData &qd) {
+  if (m.vm_count[sch_enq_vm_id]) {
+    if (SD::pop_from_pps_wfq(m.vm_wfq_inqueues[sch_enq_vm_id], qd)) {
+      if (m.enque_fifo[3].nb_write(qd)) {
+        if (m.vm_count[sch_enq_vm_id] > 0u) {
+          m.vm_count[sch_enq_vm_id]--;
+        }
+        MQM_TRACE_QD_ONCE("PPS", MT::STG_PPS_AUTH_L3_VM, "auth_up", 0, qd, 0, 0,
+                          "L3 VM→out cross_fifo");
+      } else {
+        SD::push_front_pps_wfq(m.vm_wfq_inqueues[sch_enq_vm_id], qd);
+      }
+    } else {
+      m.vm_count[sch_enq_vm_id] = 0;
+    }
+    sch_enq_vm_id = (sch_enq_vm_id + 1) % SD::kVmSlots;
+  }
+
+  if (m.vf_count[sch_enq_vf_id]) {
+    if (SD::pop_from_pps_wfq(m.vf_wfq_inqueues[sch_enq_vf_id], qd)) {
+      if (m.enque_fifo[2].nb_write(qd)) {
+        if (m.vf_count[sch_enq_vf_id] > 0u) {
+          m.vf_count[sch_enq_vf_id]--;
+        }
+        MQM_TRACE_QD_ONCE("PPS", MT::STG_PPS_AUTH_L2_VF, "auth_up", 0, qd, 0, 0,
+                          "L2 VF→L3 cross_fifo");
+      } else {
+        SD::push_front_pps_wfq(m.vf_wfq_inqueues[sch_enq_vf_id], qd);
+      }
+    } else {
+      m.vf_count[sch_enq_vf_id] = 0;
+    }
+    sch_enq_vf_id = (sch_enq_vf_id + 1) % SD::kVfSlots;
+  }
+
+  if (m.leaf_count[sch_enq_leaf_id]) {
+    if (SD::pop_from_pps_wfq(m.leaf_wfq_inqueues[sch_enq_leaf_id], qd)) {
+      if (m.enque_fifo[1].nb_write(qd)) {
+        if (m.leaf_count[sch_enq_leaf_id] > 0u) {
+          m.leaf_count[sch_enq_leaf_id]--;
+        }
+        MQM_TRACE_QD_ONCE("PPS", MT::STG_PPS_AUTH_L1_LEAF, "auth_up", 0, qd, 0,
+                          0, "L1 Leaf→L2 cross_fifo");
+      } else {
+        SD::push_front_pps_wfq(m.leaf_wfq_inqueues[sch_enq_leaf_id], qd);
+      }
+    } else {
+      m.leaf_count[sch_enq_leaf_id] = 0;
+    }
+    sch_enq_leaf_id = (sch_enq_leaf_id + 1) % SD::kLeafSlots;
+  }
+}
+
+} // namespace
 
 /*
  * ============================================================================
@@ -65,8 +167,13 @@ bool PPS_CRDT_SHAP::try_push_crs_trigger(const QueueData &qd) {
 
 void PPS_CRDT_SHAP::merge_crs_try_output() {
   ensure_pps_side_tables();
-  SD::shap_merge_crs_only_output(leaf_inflight_bitmap_, crs_trigger_fifo_,
-                                 crs_fifo_bitmap_, enque_fifo[0]);
+  QueueData merged;
+  if (SD::shap_merge_crs_only_output(leaf_inflight_bitmap_, crs_trigger_fifo_,
+                                     crs_fifo_bitmap_, enque_fifo[0], &merged)) {
+    MQM_TRACE_QD("PPS", MT::STG_PPS_AUTH_MERGE, "merge_enq", 0, merged,
+                  static_cast<int32_t>(merged.crs), 0, "enque_fifo[0]");
+    MQM_TRACE_AUTH_PIPELINE("PPS", merged, 1, "");
+  }
 }
 
 void PPS_CRDT_SHAP::detect_pps_cfg_change() {
@@ -93,6 +200,8 @@ void PPS_CRDT_SHAP::Thread_enque_scan() {
     ensure_pps_side_tables();
     const bool ret = pps_in_data.nb_read(qd);
     if (ret) {
+      MQM_TRACE_QD("PPS", MT::STG_PPS_AUTH_REQ, "auth_req", 0, qd,
+                    static_cast<int32_t>(qd.crs), 0, "pps_in_data");
       mqm_reg.pps_crs_rev_cnt = mqm_reg.pps_crs_rev_cnt + 1u;
       const uint32_t leaf_id = SD::clamp_leaf(qd.leaf_id);
       leaf_parent_vf_[leaf_id] = sc_dt::sc_uint<10>(qd.vf_id & 0x3ffu);
@@ -124,9 +233,9 @@ void PPS_CRDT_SHAP::Thread_enque_process() {
   uint32_t sch_enq_vm_id = 0;
   while (true) {
     if (rst_n.read()) {
-      SD::shap_pps_enque_pull_vm_vf_leaf_round(*this, sch_enq_vm_id, sch_enq_vf_id,
-                                               sch_enq_leaf_id, qd);
-      SD::shap_pps_enque_route_from_cross_fifos(*this, qd);
+      pps_enque_pull_with_trace(*this, sch_enq_vm_id, sch_enq_vf_id,
+                                sch_enq_leaf_id, qd);
+      pps_enque_route_with_trace(*this, qd);
     }
     wait();
   }
@@ -145,6 +254,7 @@ bool PPS_CRDT_SHAP::crdt_try_grant_or_propagate_one() {
     leaf_grant_budget[lf]--;
     if (((mqm_reg.pps_shap_sys >> 31) & 1u) != 0u) {
       if (credit_status.nb_write(qd)) {
+        MQM_TRACE_AUTH_PIPELINE("PPS", qd, -1, "");
         (void)SD::consume_single_token(leaf_token[lf]);
         mqm_reg.pps_credit_send_cnt = mqm_reg.pps_credit_send_cnt + 1u;
         const uint32_t w =
@@ -180,6 +290,8 @@ bool PPS_CRDT_SHAP::crdt_try_grant_or_propagate_one() {
     vf_grant_budget[vf_id]--;
     (void)SD::consume_single_token(vf_token[vf_id]);
     leaf_wfq_outqueues[leaf_id][up].push_back(qd);
+    MQM_TRACE_QD_ONCE("PPS", MT::STG_PPS_AUTH_L2_VF, "auth_prop", 0, qd, 0, 0,
+                      "L2 VF→Leaf wfq_out");
     pps_grant_rr_vf_ = (vf_id + 1u) % SD::kVfSlots;
     return true;
   }
@@ -197,6 +309,8 @@ bool PPS_CRDT_SHAP::crdt_try_grant_or_propagate_one() {
     vm_grant_budget[vm_id]--;
     (void)SD::consume_single_token(vm_token[vm_id]);
     vf_wfq_outqueues[vf_id][up].push_back(qd);
+    MQM_TRACE_QD_ONCE("PPS", MT::STG_PPS_AUTH_L3_VM, "auth_prop", 0, qd, 0, 0,
+                      "L3 VM→VF wfq_out");
     pps_grant_rr_vm_ = (vm_id + 1u) % SD::kVmSlots;
     return true;
   }
@@ -327,6 +441,8 @@ void PPS_CRDT_SHAP::Method_update_tokens() {
   refresh_grant_budgets();
 
   mqm_reg.pps_ready = 1u;
+  MQM_TRACE_EVT("PPS", MT::STG_PPS_TOKEN, "tick", 0, 0, 0, 0, 0, 0, 0, false, 0,
+                0, "slot_4");
 }
 
 void PPS_CRDT_SHAP::Method_pps_crdt_grant_tick() {
@@ -351,6 +467,8 @@ void PPS_CRDT_SHAP::Method_pps_crdt_grant_tick() {
     return;
 
   (void)crdt_try_grant_or_propagate_one();
+  MQM_TRACE_EVT("PPS", MT::STG_PPS_GRANT_SLOT, "tick", 0, 0, 0, 0, 0, 0, 0,
+                false, 0, 0, "slot_16");
 }
 
 void PPS_CRDT_SHAP::update_vm_vf_tokens() {

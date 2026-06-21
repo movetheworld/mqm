@@ -207,13 +207,14 @@ inline bool shap_try_push_xir_fifo(std::deque<QueueData> &xir_q,
  * CRS 与 XIR 触发 RR 合流写入 merge_out（通常为 enque_fifo[0]）；
  * merge_phase 在成功写入后翻转，实现严格交替优先权。
  */
-inline void shap_merge_rr_output(std::vector<uint8_t> &inflight_bm,
+inline bool shap_merge_rr_output(std::vector<uint8_t> &inflight_bm,
                                  std::deque<QueueData> &crs_q,
                                  std::vector<uint8_t> &crs_bm,
                                  std::deque<QueueData> &xir_q,
                                  std::vector<uint8_t> &xir_bm,
                                  sc_fifo<QueueData> &merge_out,
-                                 uint32_t &merge_phase) {
+                                 uint32_t &merge_phase,
+                                 QueueData *merged = nullptr) {
   shap_discard_stale_fifo_heads(inflight_bm, crs_q, crs_bm, xir_q, xir_bm);
   const bool crs_first = (merge_phase == 0u);
   QueueData qd;
@@ -237,12 +238,12 @@ inline void shap_merge_rr_output(std::vector<uint8_t> &inflight_bm,
     }
   }
   if (!got)
-    return;
+    return false;
   if (qd.crs == CRC_SPACE::CrsStatus::CRS_OFF)
-    return;
+    return false;
   const uint32_t lf = clamp_leaf(qd.leaf_id);
   if (bmp_get(inflight_bm, lf))
-    return;
+    return false;
   bmp_set(inflight_bm, lf, true);
   if (!merge_out.nb_write(qd)) {
     bmp_set(inflight_bm, lf, false);
@@ -253,9 +254,13 @@ inline void shap_merge_rr_output(std::vector<uint8_t> &inflight_bm,
       xir_q.push_front(qd);
       bmp_set(xir_bm, lf, true);
     }
-    return;
+    return false;
   }
   merge_phase ^= 1u;
+  if (merged != nullptr) {
+    *merged = qd;
+  }
+  return true;
 }
 
 /**
@@ -380,10 +385,11 @@ inline bool consume_single_token(sc_dt::sc_uint<32> &token) {
 }
 
 /** PPS：仅 CRS 触发合流（单桶整形无 XIR 路径）。 */
-inline void shap_merge_crs_only_output(std::vector<uint8_t> &inflight_bm,
+inline bool shap_merge_crs_only_output(std::vector<uint8_t> &inflight_bm,
                                        std::deque<QueueData> &crs_q,
                                        std::vector<uint8_t> &crs_bm,
-                                       sc_fifo<QueueData> &merge_out) {
+                                       sc_fifo<QueueData> &merge_out,
+                                       QueueData *merged = nullptr) {
   while (!crs_q.empty()) {
     const uint32_t lf = clamp_leaf(crs_q.front().leaf_id);
     if (!bmp_get(inflight_bm, lf))
@@ -393,18 +399,23 @@ inline void shap_merge_crs_only_output(std::vector<uint8_t> &inflight_bm,
   }
   QueueData qd;
   if (!shap_take_one_fifo_pending(inflight_bm, crs_q, crs_bm, qd))
-    return;
+    return false;
   if (qd.crs == CRC_SPACE::CrsStatus::CRS_OFF)
-    return;
+    return false;
   const uint32_t lf = clamp_leaf(qd.leaf_id);
   if (bmp_get(inflight_bm, lf))
-    return;
+    return false;
   bmp_set(inflight_bm, lf, true);
   if (!merge_out.nb_write(qd)) {
     bmp_set(inflight_bm, lf, false);
     crs_q.push_front(qd);
     bmp_set(crs_bm, lf, true);
+    return false;
   }
+  if (merged != nullptr) {
+    *merged = qd;
+  }
+  return true;
 }
 
 /**

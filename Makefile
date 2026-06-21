@@ -41,7 +41,7 @@ GTEST_INC = -I$(GTEST_SRC_ROOT)/include -I$(GTEST_SRC_ROOT)
 GTEST_OBJ = $(OBJ_DIR)/gtest-all.o
 GTEST_MAIN_OBJ = $(OBJ_DIR)/gtest_main.o
 
-.PHONY: all clean test test_business business_gdb run rebuild fetch-gtest
+.PHONY: all clean test test_business business_gdb run trace_run rebuild fetch-gtest
 
 all: $(MAIN_TARGET)
 
@@ -125,6 +125,9 @@ rebuild: clean all
 run: $(MAIN_TARGET)
 	./$(MAIN_TARGET)
 
+trace_run: $(MAIN_TARGET)
+	./$(MAIN_TARGET)
+
 test_run: $(TEST_TARGET)
 	./$(TEST_TARGET)
 
@@ -148,6 +151,7 @@ help:
 	@echo "  make bps_test     - Build BPS-only test (needs src/test_bps_crdt_shap.cpp)"
 	@echo "  make bps_integration_test - BPS integration (same)"
 	@echo "  make run          - Run main simulation"
+	@echo "  make trace_run    - Run mqm_sim (trace auto-export on exit)"
 	@echo "  make test_run     - Run extended functionality test"
 	@echo "  make bps_test_run - Run BPS_CRDT_SHAP specific test"
 	@echo "  make bps_integration_test_run - Run BPS_CRDT_SHAP integration test"
